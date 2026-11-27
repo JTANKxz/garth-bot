@@ -13,8 +13,26 @@ const PROVIDER_HEADERS = {
 };
 
 function getVideoId(value) {
-  const match = String(value).match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
-  return match?.[1] || null;
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
+    let id = null;
+
+    if (host === "youtu.be") {
+      id = url.pathname.split("/").filter(Boolean)[0];
+    } else if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+      id = url.searchParams.get("v");
+      if (!id) {
+        const parts = url.pathname.split("/").filter(Boolean);
+        const marker = parts.findIndex(part => ["shorts", "live", "embed"].includes(part));
+        if (marker >= 0) id = parts[marker + 1];
+      }
+    }
+
+    return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 function decryptProviderPayload(payload) {

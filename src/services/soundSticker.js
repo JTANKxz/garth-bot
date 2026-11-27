@@ -126,45 +126,45 @@ async function runFfmpeg(args, timeout = 120_000) {
     }
 }
 
-export async function convertVideoToSoundSticker(inputBuffer, durationSeconds, metadata) {
+export async function convertVideoToSoundSticker(inputBuffer, durationSeconds, metadata, startSeconds = 0) {
     const dir = await mkdtemp(path.join(tmpdir(), "garth-sound-sticker-"));
 
     try {
         const inputPath = path.join(dir, "input-video");
         const audioPath = path.join(dir, "audio.ogg");
         const webpPath = path.join(dir, "sticker.webp");
-        const seconds = Math.max(1, Math.min(MAX_SECONDS, Number(durationSeconds) || MAX_SECONDS));
+        const requestedSeconds = Math.max(1, Math.min(MAX_SECONDS, Number(durationSeconds) || MAX_SECONDS));
+        const start = Math.max(0, Number(startSeconds) || 0);
 
         await writeFile(inputPath, inputBuffer);
 
-        // O √°udio original √© extra√≠do em Opus, formato usado nas mensagens de voz.
-        await runFfmpeg([
-            "-i", inputPath,
-            "-t", String(seconds),
-            "-map", "0:a:0",
-            "-vn", "-sn", "-dn",
-            "-ac", "1", "-ar", "48000",
-            "-af", `afade=t=in:d=0.02,afade=t=out:st=${Math.max(0, seconds - 0.12).toFixed(3)}:d=0.12`,
-            "-c:a", "libopus", "-b:a", "64k", "-application", "audio",
-            "-map_metadata", "-1", "-f", "ogg", audioPath
-        ], 60_000);
+        // ReduÁ„o progressiva: qualidade, FPS, resoluÁ„o e, se necess·rio, duraÁ„o.
+        // O ·udio È extraÌdo depois da escolha visual para permanecer sincronizado.
+        const profiles = [
+            { seconds: requestedSeconds, fps: 15, size: 512, quality: 55 },
+            { seconds: requestedSeconds, fps: 15, size: 512, quality: 40 },
+            { seconds: requestedSeconds, fps: 12, size: 512, quality: 30 },
+            { seconds: requestedSeconds, fps: 10, size: 448, quality: 28 },
+            { seconds: Math.min(8, requestedSeconds), fps: 10, size: 448, quality: 25 },
+            { seconds: Math.min(6, requestedSeconds), fps: 10, size: 384, quality: 23 },
+            { seconds: Math.min(5, requestedSeconds), fps: 8, size: 384, quality: 20 },
+            { seconds: Math.min(4, requestedSeconds), fps: 8, size: 320, quality: 18 }
+        ];
 
-        const audio = await readFile(audioPath);
-        if (!audio.length) throw new Error("O v√≠deo n√£o possui √°udio aproveit√°vel.");
-        if (audio.length > 256_000) throw new Error("O √°udio ficou maior que o limite permitido.");
-
-        // Tenta qualidades progressivamente menores para respeitar o limite de 500 KB.
         let sticker = null;
-        for (const quality of [60, 50, 40, 30, 22]) {
+        let selectedSeconds = requestedSeconds;
+
+        for (const profile of profiles) {
             await runFfmpeg([
+                "-ss", String(start),
                 "-i", inputPath,
-                "-t", String(seconds),
+                "-t", String(profile.seconds),
                 "-an",
-                "-vf", "fps=15,scale=512:512:force_original_aspect_ratio=increase:flags=lanczos,crop=512:512,setsar=1",
+                "-vf", `fps=${profile.fps},scale=${profile.size}:${profile.size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${profile.size}:${profile.size},setsar=1`,
                 "-c:v", "libwebp_anim",
                 "-lossless", "0",
-                "-quality", String(quality),
-                "-compression_level", "4",
+                "-quality", String(profile.quality),
+                "-compression_level", "6",
                 "-loop", "0",
                 "-f", "webp",
                 webpPath
@@ -173,13 +173,30 @@ export async function convertVideoToSoundSticker(inputBuffer, durationSeconds, m
             const candidate = await readFile(webpPath);
             if (candidate.length <= MAX_STICKER_BYTES - 2_000) {
                 sticker = candidate;
+                selectedSeconds = profile.seconds;
                 break;
             }
         }
 
         if (!sticker) {
-            throw new Error("O v√≠deo ficou pesado demais para virar uma figurinha. Tente um trecho menor.");
+            throw new Error("N„o foi possÌvel reduzir o vÌdeo para menos de 500 KB, mesmo diminuindo qualidade, resoluÁ„o, FPS e duraÁ„o.");
         }
+
+        await runFfmpeg([
+            "-ss", String(start),
+            "-i", inputPath,
+            "-t", String(selectedSeconds),
+            "-map", "0:a:0",
+            "-vn", "-sn", "-dn",
+            "-ac", "1", "-ar", "48000",
+            "-af", `afade=t=in:d=0.02,afade=t=out:st=${Math.max(0, selectedSeconds - 0.12).toFixed(3)}:d=0.12`,
+            "-c:a", "libopus", "-b:a", "48k", "-application", "audio",
+            "-map_metadata", "-1", "-f", "ogg", audioPath
+        ], 60_000);
+
+        const audio = await readFile(audioPath);
+        if (!audio.length) throw new Error("O vÌdeo n„o possui ·udio aproveit·vel.");
+        if (audio.length > 256_000) throw new Error("O ·udio ficou maior que o limite permitido.");
 
         const metadataPath = await addStickerMetadata(sticker, metadata);
         try {
@@ -189,18 +206,18 @@ export async function convertVideoToSoundSticker(inputBuffer, durationSeconds, m
         }
 
         if (sticker.length > MAX_STICKER_BYTES) {
-            throw new Error("N√£o foi poss√≠vel reduzir a figurinha para o limite do WhatsApp.");
+            throw new Error("Os metadados fizeram a figurinha ultrapassar 500 KB.");
         }
 
-        return { sticker, audio, durationSeconds: seconds };
+        return { sticker, audio, durationSeconds: selectedSeconds, startSeconds: start };
     } finally {
         await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
     }
 }
 
-export async function sendVideoAsSoundSticker(sock, jid, inputBuffer, durationSeconds, metadata, quoted) {
+export async function sendVideoAsSoundSticker(sock, jid, inputBuffer, durationSeconds, metadata, quoted, startSeconds = 0) {
     if (!sock.user?.id) throw new Error("O WhatsApp ainda n√£o est√° conectado.");
-    const converted = await convertVideoToSoundSticker(inputBuffer, durationSeconds, metadata);
+    const converted = await convertVideoToSoundSticker(inputBuffer, durationSeconds, metadata, startSeconds);
     const uploadOptions = {
         upload: sock.waUploadToServer,
         mediaUploadTimeoutMs: 60_000
