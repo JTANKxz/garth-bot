@@ -393,3 +393,136 @@ export async function sendVideoAsSoundSticker(sock, jid, inputBuffer, durationSe
         outgoing = null;
     }
 }
+
+
+function getInputExtension(mimetype, isImage) {
+    const mime = String(mimetype || "").toLowerCase().split(";")[0].trim();
+    const known = {
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+        "video/mp4": ".mp4",
+        "video/3gpp": ".3gp",
+        "video/quicktime": ".mov",
+        "video/webm": ".webm",
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3"
+    };
+    const extension = known[mime];
+    if (!extension || (isImage ? !extension.startsWith(".") || !mime.startsWith("image/") : !mime.startsWith("video/"))) {
+        throw new Error("Formato de mídia não suportado para figurinha sonora.");
+    }
+    return extension;
+}
+
+async function getAudioDuration(file) {
+    const { stdout } = await runTool(FFPROBE, [
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        file
+    ], 20_000);
+    const duration = Number(stdout.trim());
+    if (!Number.isFinite(duration) || duration < 0.2) {
+        throw new Error("O áudio do meme não possui duração válida.");
+    }
+    return duration;
+}
+
+/**
+ * Usa uma imagem ou um vídeo sem áudio como visual e adiciona o MP3
+ * encontrado pela busca compartilhada do comando meme.
+ */
+export async function sendVisualWithExternalAudioAsSoundSticker(
+    sock,
+    jid,
+    inputBuffer,
+    mimetype,
+    isImage,
+    audioBuffer,
+    metadata,
+    quoted
+) {
+    if (!Buffer.isBuffer(inputBuffer) || !inputBuffer.length) {
+        throw new Error("A mídia visual recebida está vazia.");
+    }
+    if (!Buffer.isBuffer(audioBuffer) || !audioBuffer.length) {
+        throw new Error("Não consegui baixar o áudio do meme.");
+    }
+
+    const dir = await mkdtemp(path.join(tmpdir(), "garth-meme-sound-"));
+    let visualBuffer = null;
+    let outputBuffer = null;
+
+    try {
+        const extension = getInputExtension(mimetype, isImage);
+        const visualPath = path.join(dir, `visual${extension}`);
+        const audioPath = path.join(dir, "meme.mp3");
+        const outputPath = path.join(dir, "combined.mp4");
+
+        await Promise.all([
+            writeFile(visualPath, inputBuffer),
+            writeFile(audioPath, audioBuffer)
+        ]);
+        inputBuffer = null;
+        audioBuffer = null;
+
+        const audioDuration = await getAudioDuration(audioPath);
+        let duration = Math.min(MAX_SECONDS, audioDuration);
+        let inputArgs = [];
+
+        if (isImage) {
+            inputArgs = ["-loop", "1", "-framerate", "15", "-i", visualPath];
+        } else {
+            const info = await probeMedia(visualPath);
+            if (info.hasAudio) {
+                throw new Error("Para usar um termo de meme, o vídeo respondido precisa estar sem áudio. Use uma imagem ou um vídeo mudo.");
+            }
+            if (info.duration) duration = Math.min(duration, info.duration);
+            inputArgs = ["-i", visualPath];
+        }
+
+        if (duration < 0.2) {
+            throw new Error("A mídia ou o áudio do meme é curto demais para criar a figurinha.");
+        }
+
+        await ffmpeg([
+            ...inputArgs,
+            "-i", audioPath,
+            "-t", duration.toFixed(3),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-vf", framingFilter(15),
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-shortest",
+            "-movflags", "+faststart",
+            outputPath
+        ], 90_000);
+
+        outputBuffer = await readFile(outputPath);
+        visualBuffer = outputBuffer;
+        outputBuffer = null;
+
+        return await sendVideoAsSoundSticker(
+            sock,
+            jid,
+            visualBuffer,
+            duration,
+            metadata,
+            quoted
+        );
+    } finally {
+        inputBuffer = null;
+        audioBuffer = null;
+        visualBuffer = null;
+        outputBuffer = null;
+        await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    }
+}
