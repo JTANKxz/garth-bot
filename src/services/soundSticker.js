@@ -2,10 +2,9 @@
 import { createCipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import ffmpegPath from "ffmpeg-static";
 import {
     generateWAMessageFromContent,
     getMediaKeys,
@@ -15,10 +14,26 @@ import {
 import { addStickerMetadata } from "./sticker.js";
 
 const execFileAsync = promisify(execFile);
+const FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
+const FFPROBE = process.env.FFPROBE_PATH || "ffprobe";
 const MAX_SECONDS = 10;
 const MAX_STICKER_BYTES = 500_000;
+const METADATA_RESERVE = 2_000;
+const MAX_AUDIO_BYTES = 256_000;
 const SIDECAR_CHUNK = 64 * 1024;
 const SOUND_STICKER_BYTES = Symbol.for("garth.sound-sticker.wrapper");
+const STICKER_SIZE = 512;
+
+// [FPS, qualidade WebP, resolu√ß√£o efetiva do conte√∫do]
+const QUALITY_LADDER = [
+    [15, 60, 512],
+    [12, 50, 512],
+    [10, 45, 448],
+    [10, 35, 384],
+    [8, 30, 320],
+    [6, 25, 256],
+    [5, 20, 192]
+];
 
 function varint(value) {
     const bytes = [];
@@ -40,56 +55,38 @@ export function buildSoundStickerWrapper(sticker, audio) {
         proto.Message.StickerMessage.encode(sticker).finish(),
         lengthField(26, proto.Message.AudioMessage.encode(audio).finish())
     ]);
-    const innerMessage = lengthField(26, stickerBytes);
-    return lengthField(1, innerMessage);
+    return lengthField(1, lengthField(26, stickerBytes));
 }
 
 let encoderInstalled = false;
 
 export function installSoundStickerEncoder() {
     if (encoderInstalled) return;
-
     const originalEncode = proto.Message.encode;
     proto.Message.encode = function encode(message, writer) {
         const wrapper = message?.[SOUND_STICKER_BYTES];
         if (!wrapper) return originalEncode.call(proto.Message, message, writer);
-
-        // stickerMessage permanece no objeto para o Baileys definir mediatype="sticker".
         const { stickerMessage: _visibleOnlyToBaileys, ...rest } = message;
         const output = originalEncode.call(proto.Message, rest, writer);
         output.uint32(134 * 8 + 2).bytes(wrapper);
         return output;
     };
-
     encoderInstalled = true;
 }
 
 export async function createStreamingSidecar(audio, mediaKey, fileEncSha256) {
     const keys = await getMediaKeys(Buffer.from(mediaKey), "audio");
     const { iv, cipherKey, macKey } = keys || {};
-
-    if (!iv || !cipherKey || !macKey) {
-        throw new Error("N√£o consegui derivar as chaves do √°udio.");
-    }
+    if (!iv || !cipherKey || !macKey) throw new Error("N√£o consegui derivar as chaves do √°udio.");
 
     const cipher = createCipheriv("aes-256-cbc", cipherKey, iv);
     const encrypted = Buffer.concat([cipher.update(audio), cipher.final()]);
     const mac = createHmac("sha256", macKey)
-        .update(iv)
-        .update(encrypted)
-        .digest()
-        .subarray(0, 10);
-
-    const encryptedHash = createHash("sha256")
-        .update(encrypted)
-        .update(mac)
-        .digest();
-
+        .update(iv).update(encrypted).digest().subarray(0, 10);
+    const encryptedHash = createHash("sha256").update(encrypted).update(mac).digest();
     const expectedHash = Buffer.from(fileEncSha256);
-    if (
-        encryptedHash.length !== expectedHash.length ||
-        !timingSafeEqual(encryptedHash, expectedHash)
-    ) {
+
+    if (encryptedHash.length !== expectedHash.length || !timingSafeEqual(encryptedHash, expectedHash)) {
         throw new Error("A valida√ß√£o criptogr√°fica do √°udio falhou.");
     }
 
@@ -97,106 +94,207 @@ export async function createStreamingSidecar(audio, mediaKey, fileEncSha256) {
     for (let start = 0; start < encrypted.length; start += SIDECAR_CHUNK) {
         const previous = start === 0 ? iv : encrypted.subarray(start - 16, start);
         const chunk = encrypted.subarray(start, start + SIDECAR_CHUNK);
-        chunks.push(
-            createHmac("sha256", macKey)
-                .update(previous)
-                .update(chunk)
-                .digest()
-                .subarray(0, 10)
-        );
+        chunks.push(createHmac("sha256", macKey).update(previous).update(chunk).digest().subarray(0, 10));
     }
-
     return Buffer.concat(chunks);
 }
 
-async function runFfmpeg(args, timeout = 120_000) {
-    if (!ffmpegPath) {
-        throw new Error("O ffmpeg-static n√£o encontrou um execut√°vel para este sistema.");
-    }
-
+async function runTool(file, args, timeout = 120_000) {
     try {
-        await execFileAsync(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", ...args], {
+        return await execFileAsync(file, args, {
             timeout,
+            killSignal: "SIGKILL",
             windowsHide: true,
             maxBuffer: 4 * 1024 * 1024
         });
     } catch (error) {
+        const code = error?.code;
         const details = String(error?.stderr || error?.message || "").trim();
-        throw new Error(details.slice(-700) || "O FFmpeg n√£o conseguiu processar o v√≠deo.");
+        if (code === "ENOENT") {
+            throw new Error(`Execut√°vel "${file}" n√£o encontrado. Instale FFmpeg/FFprobe ou configure FFMPEG_PATH e FFPROBE_PATH.`);
+        }
+        if (error?.killed || code === "ETIMEDOUT") {
+            throw new Error(`${file} excedeu o tempo limite de ${Math.round(timeout / 1000)} segundos.`);
+        }
+        throw new Error(details.slice(-900) || `${file} falhou ao processar a m√≠dia.`);
     }
 }
 
-export async function convertVideoToSoundSticker(inputBuffer, durationSeconds, metadata, startSeconds = 0) {
-    const dir = await mkdtemp(path.join(tmpdir(), "garth-sound-sticker-"));
+function ffmpeg(args, timeout) {
+    return runTool(FFMPEG, ["-hide_banner", "-nostdin", "-y", ...args], timeout);
+}
 
+async function probeMedia(file) {
+    const { stdout } = await runTool(FFPROBE, [
+        "-v", "error",
+        "-show_entries", "format=duration:stream=codec_type,width,height,avg_frame_rate",
+        "-of", "json", file
+    ], 20_000);
+
+    const data = JSON.parse(stdout);
+    const video = data.streams?.find(stream => stream.codec_type === "video");
+    const audio = data.streams?.some(stream => stream.codec_type === "audio");
+    const duration = Number(data.format?.duration);
+    const [num, den] = (video?.avg_frame_rate || "").split("/").map(Number);
+    const fps = num && den ? num / den : 15;
+
+    if (!video) throw new Error("N√£o encontrei uma faixa de v√≠deo nesse arquivo.");
+    return {
+        hasAudio: Boolean(audio),
+        duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
+        width: video.width || STICKER_SIZE,
+        height: video.height || STICKER_SIZE,
+        fps: Number.isFinite(fps) && fps > 0 && fps < 1000 ? fps : 15
+    };
+}
+
+function framingFilter(fps) {
+    return [
+        `fps=${fps}`,
+        `scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=increase:flags=lanczos`,
+        `crop=${STICKER_SIZE}:${STICKER_SIZE}`,
+        "setsar=1"
+    ].join(",");
+}
+
+function webpFilter([fps, , detail]) {
+    const filters = [`fps=${fps}`];
+    if (detail < STICKER_SIZE) {
+        filters.push(
+            `scale=${detail}:${detail}:force_original_aspect_ratio=decrease:flags=area`,
+            `scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=decrease:flags=bicubic`,
+            `pad=${STICKER_SIZE}:${STICKER_SIZE}:(ow-iw)/2:(oh-ih)/2:color=black`
+        );
+    }
+    filters.push("setsar=1");
+    return filters.join(",");
+}
+
+async function encodeWebp(source, output, profile, timeout = 120_000, sample = false) {
+    const [fps, quality] = profile;
+    await ffmpeg([
+        "-i", source,
+        "-an",
+        "-vf", sample
+            ? `select='between(t,0,0.5)+between(t,2,2.5)+between(t,4,4.5)',setpts=N/(${fps}*TB),${webpFilter(profile)}`
+            : webpFilter(profile),
+        "-vsync", "0",
+        "-c:v", "libwebp_anim",
+        "-lossless", "0",
+        "-quality", String(quality),
+        "-compression_level", "4",
+        "-loop", "0",
+        "-f", "webp",
+        output
+    ], timeout);
+    return (await stat(output)).size;
+}
+
+async function extractAudio(source, start, seconds, output) {
+    const fadeOut = Math.max(0, seconds - 0.12).toFixed(3);
+    await ffmpeg([
+        ...(start > 0 ? ["-ss", start.toFixed(3)] : []),
+        "-t", seconds.toFixed(3),
+        "-i", source,
+        "-map", "0:a:0",
+        "-vn", "-sn", "-dn",
+        "-ac", "1", "-ar", "48000",
+        "-af", `afade=t=in:d=0.02,afade=t=out:st=${fadeOut}:d=0.12`,
+        "-c:a", "libopus", "-b:a", "48k", "-application", "audio",
+        "-map_metadata", "-1",
+        "-f", "ogg",
+        output
+    ], 60_000);
+
+    const audio = await readFile(output);
+    if (!audio.length) throw new Error("O √°udio extra√≠do ficou vazio.");
+    if (audio.length > MAX_AUDIO_BYTES) throw new Error("O √°udio ficou maior que o limite permitido.");
+    return audio;
+}
+
+export async function convertVideoToSoundSticker(inputBuffer, durationSeconds, metadata, startSeconds = 0) {
+    if (!Buffer.isBuffer(inputBuffer) || !inputBuffer.length) throw new Error("O v√≠deo recebido est√° vazio.");
+
+    const dir = await mkdtemp(path.join(tmpdir(), "garth-sound-sticker-"));
     try {
         const inputPath = path.join(dir, "input-video");
+        const basePath = path.join(dir, "base.mkv");
         const audioPath = path.join(dir, "audio.ogg");
-        const webpPath = path.join(dir, "sticker.webp");
+        const samplePath = path.join(dir, "sample.webp");
         const requestedSeconds = Math.max(1, Math.min(MAX_SECONDS, Number(durationSeconds) || MAX_SECONDS));
         const start = Math.max(0, Number(startSeconds) || 0);
 
         await writeFile(inputPath, inputBuffer);
+        const info = await probeMedia(inputPath);
+        if (info.duration && start >= info.duration - 0.2) {
+            throw new Error("O ponto inicial escolhido est√° no fim do v√≠deo.");
+        }
 
-        // ReduÁ„o progressiva: qualidade, FPS, resoluÁ„o e, se necess·rio, duraÁ„o.
-        // O ·udio È extraÌdo depois da escolha visual para permanecer sincronizado.
-        const profiles = [
-            { seconds: requestedSeconds, fps: 15, size: 512, quality: 55 },
-            { seconds: requestedSeconds, fps: 15, size: 512, quality: 40 },
-            { seconds: requestedSeconds, fps: 12, size: 512, quality: 30 },
-            { seconds: requestedSeconds, fps: 10, size: 448, quality: 28 },
-            { seconds: Math.min(8, requestedSeconds), fps: 10, size: 448, quality: 25 },
-            { seconds: Math.min(6, requestedSeconds), fps: 10, size: 384, quality: 23 },
-            { seconds: Math.min(5, requestedSeconds), fps: 8, size: 384, quality: 20 },
-            { seconds: Math.min(4, requestedSeconds), fps: 8, size: 320, quality: 18 }
-        ];
+        const seconds = Math.min(requestedSeconds, info.duration ? info.duration - start : requestedSeconds);
+        if (seconds < 0.2) throw new Error("O trecho do v√≠deo √© curto demais.");
+
+        // Decodifica e enquadra apenas uma vez. O √°udio come√ßa em paralelo.
+        const audioTask = info.hasAudio
+            ? extractAudio(inputPath, start, seconds, audioPath).then(
+                audio => ({ audio, error: null }),
+                error => ({ audio: null, error })
+            )
+            : Promise.resolve({ audio: null, error: new Error("O v√≠deo n√£o possui faixa de √°udio.") });
+
+        await ffmpeg([
+            ...(start > 0 ? ["-ss", start.toFixed(3)] : []),
+            "-t", seconds.toFixed(3),
+            "-i", inputPath,
+            "-map", "0:v:0",
+            "-an", "-sn", "-dn",
+            "-vf", framingFilter(Math.min(15, Math.max(1, Math.round(info.fps)))),
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "10",
+            "-pix_fmt", "yuv444p",
+            basePath
+        ], 120_000);
+
+        // Uma amostra de 1,5 s estima o peso por segundo sem recodificar o v√≠deo inteiro.
+        let firstProfile = 0;
+        if (seconds > 5) {
+            const estimateIndex = 0;
+            const sampleSize = await encodeWebp(
+                basePath,
+                samplePath,
+                QUALITY_LADDER[estimateIndex],
+                60_000,
+                true
+            ).catch(() => 0);
+
+            if (sampleSize > 0) {
+                const estimatedFullSize = sampleSize * seconds / 1.5;
+                if (estimatedFullSize > (MAX_STICKER_BYTES - METADATA_RESERVE) * 0.85) {
+                    firstProfile = estimatedFullSize > 1_400_000 ? 3 : 1;
+                    if (estimatedFullSize > 2_200_000) firstProfile = 4;
+                }
+            }
+        }
 
         let sticker = null;
-        let selectedSeconds = requestedSeconds;
-
-        for (const profile of profiles) {
-            await runFfmpeg([
-                "-ss", String(start),
-                "-i", inputPath,
-                "-t", String(profile.seconds),
-                "-an",
-                "-vf", `fps=${profile.fps},scale=${profile.size}:${profile.size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${profile.size}:${profile.size},setsar=1`,
-                "-c:v", "libwebp_anim",
-                "-lossless", "0",
-                "-quality", String(profile.quality),
-                "-compression_level", "6",
-                "-loop", "0",
-                "-f", "webp",
-                webpPath
-            ], 120_000);
-
-            const candidate = await readFile(webpPath);
-            if (candidate.length <= MAX_STICKER_BYTES - 2_000) {
-                sticker = candidate;
-                selectedSeconds = profile.seconds;
+        let selectedSeconds = seconds;
+        for (let index = firstProfile; index < QUALITY_LADDER.length; index++) {
+            const profile = QUALITY_LADDER[index];
+            const outputPath = path.join(dir, `sticker-${index}.webp`);
+            const size = await encodeWebp(basePath, outputPath, profile);
+            if (size <= MAX_STICKER_BYTES - METADATA_RESERVE) {
+                sticker = await readFile(outputPath);
                 break;
             }
         }
 
         if (!sticker) {
-            throw new Error("N„o foi possÌvel reduzir o vÌdeo para menos de 500 KB, mesmo diminuindo qualidade, resoluÁ„o, FPS e duraÁ„o.");
+            throw new Error("N√£o consegui reduzir a anima√ß√£o para menos de 500 KB. Tente um trecho mais curto.");
         }
 
-        await runFfmpeg([
-            "-ss", String(start),
-            "-i", inputPath,
-            "-t", String(selectedSeconds),
-            "-map", "0:a:0",
-            "-vn", "-sn", "-dn",
-            "-ac", "1", "-ar", "48000",
-            "-af", `afade=t=in:d=0.02,afade=t=out:st=${Math.max(0, selectedSeconds - 0.12).toFixed(3)}:d=0.12`,
-            "-c:a", "libopus", "-b:a", "48k", "-application", "audio",
-            "-map_metadata", "-1", "-f", "ogg", audioPath
-        ], 60_000);
-
-        const audio = await readFile(audioPath);
-        if (!audio.length) throw new Error("O vÌdeo n„o possui ·udio aproveit·vel.");
-        if (audio.length > 256_000) throw new Error("O ·udio ficou maior que o limite permitido.");
+        const audioResult = await audioTask;
+        if (!audioResult.audio) throw audioResult.error || new Error("N√£o foi poss√≠vel extrair o √°udio do v√≠deo.");
+        const audio = audioResult.audio;
 
         const metadataPath = await addStickerMetadata(sticker, metadata);
         try {
@@ -257,11 +355,7 @@ export async function sendVideoAsSoundSticker(sock, jid, inputBuffer, durationSe
     }
 
     content.stickerMessage.isAnimated = true;
-    content[SOUND_STICKER_BYTES] = buildSoundStickerWrapper(
-        content.stickerMessage,
-        audioMessage
-    );
-
+    content[SOUND_STICKER_BYTES] = buildSoundStickerWrapper(content.stickerMessage, audioMessage);
     installSoundStickerEncoder();
     await sock.relayMessage(jid, content, { messageId: outgoing.key.id });
     return outgoing.key.id;
