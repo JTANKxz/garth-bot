@@ -84,12 +84,13 @@ export default {
             }, { quoted: msg });
         }
 
+        let input = null;
         try {
             await sock.sendMessage(jid, {
                 react: { text: "⏳", key: msg.key }
             });
 
-            const input = await downloadMediaMessage(
+            input = await downloadMediaMessage(
                 mediaMessage,
                 "buffer",
                 { options: { signal: AbortSignal.timeout(60000) } },
@@ -119,6 +120,8 @@ export default {
                 metadata,
                 msg
             );
+            // O envio terminou; n?o manter o v?deo original referenciado no handler.
+            input = null;
 
             await sock.sendMessage(jid, {
                 react: { text: "🔊", key: msg.key }
