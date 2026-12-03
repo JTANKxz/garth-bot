@@ -36,7 +36,13 @@ async function loadCommandsFrom(dir, permission) {
     for (const file of files) {
         const cmdPath = path.join(dir, file)
         const fileUrl = pathToFileURL(cmdPath).href + `?update=${Date.now()}`
-        const cmd = (await import(fileUrl)).default
+        let cmd
+        try {
+            cmd = (await import(fileUrl)).default
+        } catch (err) {
+            console.error(`❌ Erro ao carregar comando ${file}:`, err)
+            continue
+        }
 
         if (!cmd?.name) continue
 
