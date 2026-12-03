@@ -19,7 +19,7 @@ const LUCKY_DB = "database/lucky.json";
 
 export default {
   name: "perfil",
-  aliases: ["p", "me"],
+  aliases: ["me"],
   description: "Mostra seu perfil com nível, economia e emprego",
   category: "utils",
 
