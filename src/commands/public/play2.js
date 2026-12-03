@@ -2,9 +2,10 @@
 import fs from "fs";
 import path from "path";
 import yts from "yt-search";
+import youtubeDl from "youtube-dl-exec";
+import ffmpegPath from "ffmpeg-static";
 import { getGroupConfig } from "../../utils/groups.js";
 import { getBotConfig } from "../../config/botConfig.js";
-import { downloadYoutubeAudio } from "../../services/youtubeScraper.js";
 
 // Cooldown DB (persistente, funciona mesmo se reiniciar)
 const cooldownPath = path.resolve("src/database/playCooldown.json");
@@ -139,7 +140,16 @@ export default {
 
             outputFile = path.join(process.cwd(), `temp-${Date.now()}.mp3`);
 
-            const result = await downloadYoutubeAudio(videoUrl, outputFile);
+            const result = await youtubeDl(videoUrl, {
+                extractAudio: true,
+                audioFormat: "mp3",
+                audioQuality: 0,
+                ffmpegLocation: ffmpegPath,
+                noPlaylist: true,
+                noWarnings: true,
+                output: outputFile.replace(/\.mp3$/, ".%(ext)s"),
+                printJson: true,
+            });
 
             let thumb = null;
             if (metadata.thumbnail) {
@@ -155,11 +165,11 @@ export default {
 
             const caption =
                 `╔════ *${botName}* ════╗
-> Título: ${metadata.title || result.title}
+> Título: ${metadata.title || result.title || "Desconhecido"}
 
-> Duração: ${metadata.duration || `${result.duration}s`}
+> Duração: ${metadata.duration || (result.duration ? `${result.duration}s` : "Desconhecida")}
 
-> Canal: ${metadata.channel || result.author}
+> Canal: ${metadata.channel || result.channel || result.uploader || "Desconhecido"}
 
 > ${metadata.views || ""}
 
