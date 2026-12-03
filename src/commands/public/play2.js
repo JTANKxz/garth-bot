@@ -1,20 +1,21 @@
-//src/commands/public/play.js
+
 import fs from "fs";
 import path from "path";
 import yts from "yt-search";
-import youtubeDl from "youtube-dl-exec";
-import ffmpegPath from "ffmpeg-static";
+import { RyndlClient } from "ryndl";
 import { getGroupConfig } from "../../utils/groups.js";
 import { getBotConfig } from "../../config/botConfig.js";
 
-// Cooldown DB (persistente, funciona mesmo se reiniciar)
+const client = new RyndlClient();
+
 const cooldownPath = path.resolve("src/database/playCooldown.json");
-const COOLDOWN_MS = 3 * 60 * 1000; // 3 min
+const COOLDOWN_MS = 3 * 60 * 1000;
 
 function loadCooldown() {
     if (!fs.existsSync(cooldownPath)) {
         fs.writeFileSync(cooldownPath, JSON.stringify({}, null, 2));
     }
+
     return JSON.parse(fs.readFileSync(cooldownPath, "utf8"));
 }
 
@@ -50,7 +51,10 @@ export default {
         const query = args.join(" ").trim();
 
         if (!query) {
-            await sock.sendMessage(jid, { react: { text: "❌", key: msg.key } });
+            await sock.sendMessage(jid, {
+                react: { text: "❌", key: msg.key }
+            });
+
             return sock.sendMessage(
                 jid,
                 { text: `❗ Use: ${prefix}play [nome da música]` },
@@ -58,17 +62,18 @@ export default {
             );
         }
 
-        // ===== COOLDOWN (por grupo + usuário) =====
+        // ===== COOLDOWN =====
         const isCreator = sender === botConfig.botCreator;
 
-        // Verifica VIP
         let isVip = false;
         const luckyPath = path.resolve("src/database/lucky.json");
+
         if (fs.existsSync(luckyPath)) {
             try {
                 const luckyDB = JSON.parse(fs.readFileSync(luckyPath, "utf8"));
                 const user = luckyDB[jid]?.[sender];
                 const vipUntil = user?.items?.vip_profile || 0;
+
                 if (vipUntil > Date.now()) {
                     isVip = true;
                 }
@@ -77,7 +82,7 @@ export default {
 
         const cdDB = loadCooldown();
         const now = Date.now();
-        
+
         if (!isCreator && !isVip) {
             if (!cdDB[jid]) cdDB[jid] = {};
             if (!cdDB[jid][sender]) cdDB[jid][sender] = 0;
@@ -85,36 +90,45 @@ export default {
             const lastUse = cdDB[jid][sender];
 
             if (now - lastUse < COOLDOWN_MS) {
-              const wait = COOLDOWN_MS - (now - lastUse);
-              await sock.sendMessage(jid, { react: { text: "⏳", key: msg.key } });
-              return sock.sendMessage(
-                  jid,
-                  { text: `⏳ Espere *${formatWait(wait)}* para usar *${prefix}play* novamente.` },
-                  { quoted: msg }
-              );
+                const wait = COOLDOWN_MS - (now - lastUse);
+
+                await sock.sendMessage(jid, {
+                    react: { text: "⏳", key: msg.key }
+                });
+
+                return sock.sendMessage(
+                    jid,
+                    {
+                        text: `⏳ Espere *${formatWait(wait)}* para usar *${prefix}play* novamente.`
+                    },
+                    { quoted: msg }
+                );
             }
 
-            // Grava o cooldown imediatamente para evitar múltiplas chamadas simultâneas
             cdDB[jid][sender] = now;
             saveCooldown(cdDB);
         }
-        // =========================================
+        // ====================
 
-        await sock.sendMessage(jid, { react: { text: "⏳", key: msg.key } });
-
-        let outputFile = null;
+        await sock.sendMessage(jid, {
+            react: { text: "⏳", key: msg.key }
+        });
 
         try {
             let videoUrl;
             let metadata = {};
 
+            // ===== PESQUISA NO YOUTUBE =====
             if (query.startsWith("http")) {
                 videoUrl = query;
             } else {
                 const search = await yts(query);
 
                 if (!search.videos.length) {
-                    await sock.sendMessage(jid, { react: { text: "❌", key: msg.key } });
+                    await sock.sendMessage(jid, {
+                        react: { text: "❌", key: msg.key }
+                    });
+
                     return sock.sendMessage(
                         jid,
                         { text: `❌ Nenhum resultado encontrado para "${query}".` },
@@ -123,6 +137,7 @@ export default {
                 }
 
                 const first = search.videos[0];
+
                 videoUrl = first.url;
 
                 metadata = {
@@ -132,44 +147,72 @@ export default {
                     views: first.views
                         ? `${first.views.toLocaleString()} visualizações`
                         : "Visualizações desconhecidas",
-                    thumbnail: first.thumbnail,
+                    thumbnail: first.thumbnail
                 };
             }
 
-            await sock.sendMessage(jid, { react: { text: "🔄", key: msg.key } });
-
-            outputFile = path.join(process.cwd(), `temp-${Date.now()}.mp3`);
-
-            const result = await youtubeDl(videoUrl, {
-                extractAudio: true,
-                audioFormat: "mp3",
-                audioQuality: 0,
-                ffmpegLocation: ffmpegPath,
-                noPlaylist: true,
-                noWarnings: true,
-                output: outputFile.replace(/\.mp3$/, ".%(ext)s"),
-                printJson: true,
+            await sock.sendMessage(jid, {
+                react: { text: "🔄", key: msg.key }
             });
 
+            // ===== DOWNLOAD PELO RYNDL =====
+            console.log("[play] Solicitando MP3 ao RYNDL:", videoUrl);
+
+            const result = await client.ytmp3(videoUrl);
+
+            console.log("[play] Resposta do RYNDL:");
+            console.dir(result, { depth: 3 });
+
+            if (!result?.download) {
+                throw new Error("RYNDL não retornou uma URL de download.");
+            }
+
+            // ===== BAIXAR O ARQUIVO =====
+            console.log("[play] Baixando arquivo MP3...");
+
+            const response = await fetch(result.download);
+
+            if (!response.ok) {
+                throw new Error(
+                    `Falha ao baixar MP3: HTTP ${response.status}`
+                );
+            }
+
+            const audioBuffer = Buffer.from(
+                await response.arrayBuffer()
+            );
+
+            if (!audioBuffer.length) {
+                throw new Error("O arquivo MP3 recebido está vazio.");
+            }
+
+            console.log(
+                `[play] MP3 recebido: ${(audioBuffer.length / 1024 / 1024).toFixed(2)} MB`
+            );
+
+            // ===== MINIATURA =====
             let thumb = null;
+
             if (metadata.thumbnail) {
                 try {
                     const res = await fetch(metadata.thumbnail);
+
                     if (res.ok) {
                         thumb = Buffer.from(await res.arrayBuffer());
                     }
-                } catch { }
+                } catch (err) {
+                    console.log("[play] Não foi possível obter a thumbnail:", err.message);
+                }
             }
 
-            const audioBuffer = fs.readFileSync(outputFile);
-
+            // ===== LEGENDA =====
             const caption =
                 `╔════ *${botName}* ════╗
 > Título: ${metadata.title || result.title || "Desconhecido"}
 
-> Duração: ${metadata.duration || (result.duration ? `${result.duration}s` : "Desconhecida")}
+> Duração: ${metadata.duration || "Desconhecida"}
 
-> Canal: ${metadata.channel || result.channel || result.uploader || "Desconhecido"}
+> Canal: ${metadata.channel || "Desconhecido"}
 
 > ${metadata.views || ""}
 
@@ -177,41 +220,44 @@ export default {
 ╚═════════════════╝`;
 
             if (thumb) {
-                await sock.sendMessage(jid, { image: thumb, caption }, { quoted: msg });
+                await sock.sendMessage(
+                    jid,
+                    { image: thumb, caption },
+                    { quoted: msg }
+                );
             }
 
+            // ===== ENVIAR ÁUDIO =====
             await sock.sendMessage(
                 jid,
                 {
                     audio: audioBuffer,
                     mimetype: "audio/mpeg",
-                    ptt: false,
+                    ptt: false
                 },
                 { quoted: msg }
             );
 
-            // apaga arquivo temp
-            try {
-                fs.unlinkSync(outputFile);
-            } catch { }
-            outputFile = null;
+            await sock.sendMessage(jid, {
+                react: { text: "✅", key: msg.key }
+            });
 
+            console.log("[play] Música enviada com sucesso!");
 
-            await sock.sendMessage(jid, { react: { text: "✅", key: msg.key } });
         } catch (err) {
-            console.error("Erro no comando play:", err);
+            console.error("[play] Erro ao processar música:", err);
 
-            // tenta limpar arquivo temp se sobrou
-            if (outputFile) {
-                try { fs.unlinkSync(outputFile); } catch { }
-            }
+            await sock.sendMessage(jid, {
+                react: { text: "❌", key: msg.key }
+            });
 
-            await sock.sendMessage(jid, { react: { text: "❌", key: msg.key } });
             await sock.sendMessage(
                 jid,
-                { text: "❌ Ocorreu um erro ao processar sua solicitação." },
+                {
+                    text: `❌ Erro ao baixar música.\n\n*Detalhes:* ${err.message}`
+                },
                 { quoted: msg }
             );
         }
-    },
+    }
 };
