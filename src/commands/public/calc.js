@@ -1,4 +1,5 @@
 import { getBotConfig } from "../../config/botConfig.js";
+import { getGroupConfig } from "../../utils/groups.js";
 export default {
   name: "calc",
   aliases: ["calcular", "cal", "mat"],
