@@ -15,7 +15,7 @@ async function askConnectionMethod() {
     })
 
     return new Promise(resolve => {
-        rl.question('\nðŸ” Escolha o mÃ©todo de conexÃ£o:\n1 - QR Code\n2 - CÃ³digo de Pareamento\n\nOpÃ§Ã£o (1 ou 2): ', (choice) => {
+        rl.question('\nEscolha o método de conexão:\n1 - QR Code\n2 - Códigos de Pareamento\n\nOpção (1 ou 2): ', (choice) => {
             rl.close()
             resolve(choice.trim())
         })
@@ -29,7 +29,7 @@ async function askPhoneNumber() {
     })
 
     return new Promise(resolve => {
-        rl.question('ðŸ“ž Digite o nÃºmero para conectar (somente dÃ­gitos, ex: 55869999999): ', (num) => {
+        rl.question('Digite o número para conectar (somente dígitos, ex: 55869999999): ', (num) => {
             rl.close()
             resolve(num.trim())
         })
@@ -41,7 +41,7 @@ async function start() {
     const hasAuth = fs.existsSync(authPath)
 
     if (hasAuth) {
-        console.log("ðŸ” SessÃ£o detectada! Conectando automaticamente...")
+        console.log("Sessão detectada! Conectando automaticamente...")
         connectBot(null, messageHandler, 'qr')
         return
     }
@@ -54,15 +54,15 @@ async function start() {
     
     if (method === '1') {
         // ConexÃ£o via QR Code
-        console.log('\nðŸ“± Modo QR Code selecionado')
+        console.log('\n1 - Modo QR Code selecionado')
         connectBot(null, messageHandler, 'qr')
     } else if (method === '2') {
         // ConexÃ£o via CÃ³digo de Pareamento
-        console.log('\nðŸ“² Modo CÃ³digo de Pareamento selecionado')
+        console.log('\n2 - Modo Código de Pareamento selecionado')
         const phoneNumber = await askPhoneNumber()
         connectBot(phoneNumber, messageHandler, 'pairing')
     } else {
-        console.log('âŒ OpÃ§Ã£o invÃ¡lida! Usando QR Code por padrÃ£o...')
+        console.log('Opção inválida! Usando QR Code por padrão...')
         connectBot(null, messageHandler, 'qr')
     }
 }
